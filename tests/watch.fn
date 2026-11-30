@@ -1,0 +1,101 @@
+package dirwatch
+
+import linux
+import std.env
+import std.fs
+import std.text
+
+fn scratch() String {
+    const configured = env.Get("TMPDIR") else {
+        return "/tmp"
+    }
+    match configured {
+        None: "/tmp"
+        Some(path): text.Copy(path)
+    }
+}
+
+fn put(path String, content String) void {
+    fs.WriteTextAtomic(path + "+", content, 4096) else {
+        panic("cannot write " + path)
+    }
+    fs.Replace(path + "+", path) else {
+        panic("cannot replace " + path)
+    }
+}
+
+// Waits a little for the watch's descriptor and reads it.
+fn told(&watch Watch) bool {
+    const poller = linux.NewPoller() else {
+        panic("no poller")
+    }
+    poller.Watch(watch.Descriptor(), 1) else {
+        panic("cannot watch")
+    }
+    const ready = poller.Wait(500) else {
+        panic("cannot wait")
+    }
+    if ready.TimedOut return false
+    watch.Readable()
+}
+
+test "only the named files wake the watch" {
+    const dir = fs.CreateTempDirectory(scratch(), "dirwatch-") else {
+        panic("no scratch directory")
+    }
+    var watch = Files(dir, "passwd group")
+    expect(watch.Start() && watch.Descriptor() >= 0 && watch.Deadline() == -1)
+    put(dir + "/other", "x")
+    expect(!told(&watch))
+    put(dir + "/passwd", "x")
+    expect(told(&watch))
+    fs.RemoveFile(dir + "/passwd") else {
+        panic("cannot remove")
+    }
+    expect(told(&watch))
+    watch.Close()
+    expect(watch.Descriptor() == -1)
+    fs.RemoveTree(dir, 64, 8) else {
+        panic("cannot remove the directory")
+    }
+}
+
+test "a missing directory is waited for and followed once made" {
+    const dir = fs.CreateTempDirectory(scratch(), "dirwatch-") else {
+        panic("no scratch directory")
+    }
+    var watch = Directory(dir + "/later")
+    expect(!watch.Start() && watch.Descriptor() >= 0)
+    fs.CreateDirectory(dir + "/later") else {
+        panic("cannot make the directory")
+    }
+    expect(told(&watch))
+    put(dir + "/later/any", "x")
+    expect(told(&watch))
+    fs.RemoveFile(dir + "/later/any") else {
+        panic("cannot remove")
+    }
+    expect(told(&watch))
+    linux.RemoveEmptyDirectory(dir + "/later") else {
+        panic("cannot remove the directory")
+    }
+    expect(told(&watch))
+    expect(!watch.Due())
+    watch.Close()
+    fs.RemoveTree(dir, 64, 8) else {
+        panic("cannot remove the directory")
+    }
+}
+
+test "a directory with no parent to watch is tried again later" {
+    var watch = Files("/nonexistent-dirwatch/a/b", "x")
+    expect(!watch.Start() && watch.Descriptor() == -1)
+    expect(watch.Deadline() > 4000 && !watch.Due())
+    watch.Close()
+    expect(watch.Deadline() == -1)
+}
+
+test "the parent of a path is found" {
+    expect(parentOf("/a/b") == "/a" && parentOf("/a") == "/")
+    expect(parentOf("/a/b/") == "/a" && parentOf("a") == ".")
+}

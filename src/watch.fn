@@ -1,0 +1,284 @@
+package dirwatch
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+fn closedWrite() u32 {
+    8
+}
+
+fn movedIn() u32 {
+    128
+}
+
+fn created() u32 {
+    256
+}
+
+fn deleted() u32 {
+    512
+}
+
+fn selfDeleted() u32 {
+    1024
+}
+
+fn selfMoved() u32 {
+    2048
+}
+
+fn overflowed() u32 {
+    16384
+}
+
+fn ignored() u32 {
+    32768
+}
+
+fn onlyDirectory() u32 {
+    16777216
+}
+
+fn retryMicroseconds() u64 {
+    5000000
+}
+
+fn bufferSize() u64 {
+    4096
+}
+
+fn exists(path String) bool {
+    const status = linux.Status(path)
+    match status {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+// Returns the directory a path lies in.
+fn parentOf(path String) String {
+    var end = text.ByteLen(path)
+    while end > 1 && texts.ByteAt(path, end - 1) == 47 {
+        end -= 1
+    }
+    while end > 0 && texts.ByteAt(path, end - 1) != 47 {
+        end -= 1
+    }
+    while end > 1 && texts.ByteAt(path, end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 return "."
+    texts.Slice(path, 0, end)
+}
+
+// Opens a watcher on one path, or gives back -1.
+fn watching(path String, events u32) i32 {
+    const opened = linux.NewWatcher()
+    match opened {
+        Err(error): -1
+        Ok(descriptor): {
+            const added = linux.WatchPath(descriptor, path, events)
+            match added {
+                Ok(watch): descriptor
+                Err(error): {
+                    linux.CloseDescriptor(descriptor)
+                    - 1
+                }
+            }
+        }
+    }
+}
+
+// Follows the files of a directory for a program that waits on many
+// things in one loop. It tells when to look at them again: when one of
+// the named files is written, replaced or removed, when the kernel lost
+// track of what happened, and when the directory itself goes away or
+// comes back. A directory that is missing is waited for.
+//
+// Give `Descriptor` to the loop's poller and call `Readable` when it is
+// ready; wait at most `Deadline` and call `Due` when it passes. The
+// descriptor changes when the directory goes away or comes back, so read
+// it again after each call.
+struct Watch {
+    directory String
+    names texts.List
+    any bool
+    descriptor i32
+    following bool
+    retryAt u64
+
+    // Returns the descriptor to wait on, or -1 while there is none.
+    fn Descriptor(self) i32 {
+        self.descriptor
+    }
+
+    // Returns how many milliseconds the loop may wait before calling
+    // `Due`, or -1 when it may wait without limit.
+    fn Deadline(self) i64 {
+        if self.retryAt == 0 return -1
+        const now = linux.MonotonicMicroseconds()
+        if now >= self.retryAt return 0
+        const left = i64.From((self.retryAt - now + 999) / 1000) else {
+            return 0
+        }
+        left
+    }
+
+    fn release(&self) void {
+        if self.descriptor >= 0 {
+            linux.CloseDescriptor(self.descriptor)
+        }
+        self.descriptor = -1
+        self.following = false
+    }
+
+    // Starts following the directory. Reports whether to look at the
+    // files: always once the directory is followed, since a change may
+    // have come before.
+    fn Start(&self) bool {
+        if self.follow() return true
+        if !self.awaitCreation() return false
+        // The directory appeared while the one above it was being
+        // watched: follow it now, or try again later.
+        if self.follow() return true
+        self.retryLater()
+        false
+    }
+
+    fn follow(&self) bool {
+        self.release()
+        self.retryAt = 0
+        const events = closedWrite() | movedIn() | deleted() | selfDeleted() |
+            selfMoved()
+        const followed = watching(self.directory, events)
+        if followed < 0 return false
+        self.descriptor = followed
+        self.following = true
+        true
+    }
+
+    fn retryLater(&self) void {
+        self.retryAt = linux.MonotonicMicroseconds() + retryMicroseconds()
+    }
+
+    // Waits for the directory to appear in the one above it. Reports
+    // whether it is already there.
+    fn awaitCreation(&self) bool {
+        const events = created() | movedIn() | onlyDirectory()
+        const parent = watching(parentOf(self.directory), events)
+        if parent < 0 {
+            self.retryLater()
+            return false
+        }
+        if exists(self.directory) {
+            linux.CloseDescriptor(parent)
+            return true
+        }
+        self.descriptor = parent
+        self.following = false
+        false
+    }
+
+    // Reads what the descriptor holds. Reports whether to look at the
+    // files.
+    fn Readable(&self) bool {
+        if self.descriptor < 0 return false
+        const read = linux.ReadSome(self.descriptor, bufferSize())
+        const data = match read {
+            Err(error): {
+                return false
+            }
+            Ok(found): found
+        }
+        const size = data.Len() else {
+            return false
+        }
+        if size == 0 return false
+        if !self.following {
+            if !exists(self.directory) return false
+            return self.Start()
+        }
+        const outcome = self.changes(data)
+        if !outcome.gone return outcome.changed
+        // The files are looked at whether or not the directory could be
+        // followed again.
+        discard self.Start()
+        true
+    }
+
+    fn changes(self, data bytes.Bytes) seen {
+        var outcome = seen { changed = self.any gone = false }
+        var offset u64 = 0
+        var reading = true
+        while reading {
+            const found = linux.ChangeAt(data, offset)
+            match found {
+                None: {
+                    reading = false
+                }
+                Some(change): {
+                    offset = change.Next
+                    outcome = self.counted(outcome, change)
+                }
+            }
+        }
+        outcome
+    }
+
+    fn counted(self, outcome seen, change linux.Change) seen {
+        const away = selfDeleted() | selfMoved() | ignored()
+        if change.Has(away) {
+            return seen { changed = outcome.changed gone = true }
+        }
+        if change.Has(overflowed()) {
+            return seen { changed = true gone = outcome.gone }
+        }
+        if outcome.changed return outcome
+        seen {
+            changed = self.names.Contains(change.Name)
+            gone = outcome.gone
+        }
+    }
+
+    // Tries again after the directory could not be followed. Reports
+    // whether to look at the files.
+    fn Due(&self) bool {
+        if self.retryAt == 0 return false
+        if linux.MonotonicMicroseconds() < self.retryAt return false
+        self.Start()
+    }
+
+    // Stops following the directory.
+    fn Close(&self) void {
+        self.release()
+        self.retryAt = 0
+    }
+}
+
+// What one read of the descriptor told.
+struct seen {
+    changed bool
+    gone bool
+}
+
+// Prepares to follow some files of a directory, named with a space
+// between them. Call `Start` to begin.
+fn Files(directory String, names String) own Watch {
+    own Watch {
+        directory = text.Copy(directory)
+        names = texts.Fields(names)
+        any = false
+        descriptor = -1
+        following = false
+        retryAt = 0
+    }
+}
+
+// Prepares to follow every file of a directory. Call `Start` to begin.
+fn Directory(directory String) own Watch {
+    var watch = Files(directory, "")
+    watch.any = true
+    watch
+}
