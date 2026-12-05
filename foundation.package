@@ -1,9 +1,9 @@
 format foundation.package/v1
 name dirwatch
-version 0.1.0
+version 0.1.1
 language 1
 fcs strict
 source src
 test_source tests
-dependency linux ^0.1.23 registry foundation
+dependency linux ^0.2.3 registry foundation
 dependency texts ^0.1.5 registry foundation

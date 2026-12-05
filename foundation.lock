@@ -1,7 +1,8 @@
 format foundation.lock/v1
-root dirwatch 0.1.0
+root dirwatch 0.1.1
 target linux
-package linux 0.1.23 sha256:3586ea68a5a32e7b7f9d8f77bb77ad49324ee2d5d2ab43a202f8839f6300535a registry foundation
-package texts 0.1.5 sha256:9ffbfea0715e3a683d276a3d89b40168c5924aec2cbe01c9218519fac4ad4c9a registry foundation
+package linux 0.2.3 sha256:ae323bd81ab1fd85622be648391e1d5c337015aefcea26d5fc11347dc3585752 registry foundation
+package texts 0.1.12 sha256:710e8f7967aab038677ca0b43d8e9c177cdc8e8055352593f8875a2b720a1ee4 registry foundation
 edge dirwatch linux
 edge dirwatch texts
+edge linux texts
